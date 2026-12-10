@@ -172,10 +172,12 @@ class MISCalculator:
             if inv.document_no in combined_docs and covered > 0:
                 is_settled = True
             elif covered > 0:
-                # Fully settled if covered matches gross minus any standard TDS (up to 10%)
+                # Fully settled if covered matches gross minus standard TDS
+                # (Sales invoices max 2% TDS; Purchase invoices max 10% TDS)
+                max_tds_rate = 0.02 if inv.document_type == "Sales" else 0.10
                 if amount_matches_with_tds(covered, inv, tol=2.0) is not None:
                     is_settled = True
-                elif covered >= inv.gross_amount - round(inv.net_amount * 0.10) - 2.0:
+                elif covered >= inv.gross_amount - round(inv.net_amount * max_tds_rate) - 2.0:
                     is_settled = True
 
             if not is_settled:

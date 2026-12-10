@@ -9,7 +9,11 @@ import unittest
 
 from src.cli import run_pipeline
 from src.db import DatabaseManager
+from src.exceptions import ExceptionDetector
+from src.mis import MISCalculator
+from src.models import BankTransaction, SapInvoice, TallyVoucher
 from src.parsers import AmountParser, DateNormalizer, PartyNameNormalizer, ReferenceExtractor
+from src.reconcile import ReconciliationEngine
 from src.rule_compiler import AIRuleCompiler, LLMClient
 from src.rule_engine import RuleExecutor
 
@@ -132,6 +136,57 @@ class TestEndToEndAndIdempotency(unittest.TestCase):
             self.assertEqual(ast1["flag_rules"][0]["flag"], "high_value")
             self.assertEqual(len(amb1), 1)
             self.assertEqual(amb1, amb2)
+            db.close()
+
+
+class TestReconciliationAndMISUnit(unittest.TestCase):
+    def test_duplicate_combined_fee_and_direction_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(Path(tmp) / "recon.db")
+            db.upsert_parties([("V1", "Alpha Cements Pvt Ltd", "alpha cements", "Vendor")])
+            db.upsert_parties([("C1", "Beta Builders Ltd", "beta builders", "Customer")])
+
+            # 1. Duplicate Tally payment (PMT-002 should be flagged duplicate of PMT-001)
+            # 2. Combined receipts RCT-001 + RCT-002 -> B2 with Rs 11.80 bank charge
+            # 3. Direction-inverted voucher RCT-003 ('in') vs B3 ('out')
+            db.upsert_tally_vouchers([
+                TallyVoucher("PMT-001", "2026-07-02", "Payment", "Alpha Cements", "V1", "Pay 1", 0.0, 10000.0, "out", 10000.0),
+                TallyVoucher("PMT-002", "2026-07-02", "Payment", "Alpha Cements", "V1", "Pay 1 dup", 0.0, 10000.0, "out", 10000.0),
+                TallyVoucher("RCT-001", "2026-07-05", "Receipt", "Beta Builders", "C1", "Part 1", 20000.0, 0.0, "in", 20000.0),
+                TallyVoucher("RCT-002", "2026-07-05", "Receipt", "Beta Builders", "C1", "Part 2", 30000.0, 0.0, "in", 30000.0),
+                TallyVoucher("RCT-003", "2026-07-08", "Receipt", "Alpha Cements", "V1", "Being payment to Alpha", 5000.0, 0.0, "in", 5000.0),
+            ])
+            db.upsert_bank_transactions([
+                BankTransaction("B1", "2026-07-03", "2026-07-03", "RTGS DR-HDFC-ALPHA CEMENTS", "R1", 10000.0, 0.0, "out", 10000.0, 90000.0, 1),
+                BankTransaction("B2", "2026-07-05", "2026-07-05", "RTGS CR-ICIC-BETA BUILDERS", "R2", 0.0, 49988.20, "in", 49988.20, 139988.20, 2),
+                BankTransaction("B3", "2026-07-08", "2026-07-08", "NEFT DR-HDFC-ALPHA CEMENTS", "R3", 5000.0, 0.0, "out", 5000.0, 134988.20, 3),
+            ])
+
+            engine = ReconciliationEngine(db, {"B1": "V1", "B2": "C1", "B3": "V1"})
+            ctx = engine.run()
+            excs = {(e.source, e.record_id): e.exception_type for e in ExceptionDetector(db).detect(ctx)}
+
+            self.assertEqual(excs[("tally", "PMT-002")], "duplicate")
+            self.assertEqual(excs[("tally", "RCT-002")], "amount_mismatch")
+            self.assertEqual(excs[("tally", "RCT-003")], "needs_review")
+            self.assertEqual(excs[("bank", "B3")], "needs_review")
+            db.close()
+
+    def test_sales_partial_payment_not_marked_settled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(Path(tmp) / "mis.db")
+            db.upsert_parties([("C1", "Beta Builders Ltd", "beta builders", "Customer")])
+            # Net 100,000 + GST 18,000 = Gross 118,000. 2% TDS = 2,000 -> full net-of-TDS = 116,000.
+            # 91% payment (107,380) must NOT be treated as settled even though it's within 10% of gross.
+            db.upsert_sap_invoices([
+                SapInvoice("9001", "2026-07-01", "2026-07-31", "Sales", "C1", "Beta Builders Ltd", "INV-9001", 100000.0, 18000.0, 118000.0),
+            ])
+            db.upsert_tally_vouchers([
+                TallyVoucher("RCT-9001", "2026-07-10", "Receipt", "Beta Builders", "C1", "against Inv 9001 part", 107380.0, 0.0, "in", 107380.0),
+            ])
+            ctx = ReconciliationEngine(db, {}).run()
+            mis = MISCalculator(db).compute_month("2026-07")
+            self.assertEqual(mis["receivables_outstanding"], 118000.0)
             db.close()
 
 
