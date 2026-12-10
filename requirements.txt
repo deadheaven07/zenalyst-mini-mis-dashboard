@@ -1,0 +1,6 @@
+# Core dependencies (standard library handles sqlite3, csv, json, re, argparse)
+rapidfuzz>=3.0.0
+streamlit>=1.35.0
+pandas>=2.0.0
+google-genai>=1.0.0
+openai>=1.30.0
