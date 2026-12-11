@@ -504,6 +504,19 @@ class TallyBankOneToManyPass(MatchingPass):
                     elif 0.05 < abs(diff) <= 100.0:
                         fee_combos.append((combo, diff))
 
+            def _mark_ambiguous(combos: list[tuple[BankTransaction, ...]]) -> None:
+                seen_banks: dict[str, BankTransaction] = {}
+                for combo in combos:
+                    for b in combo:
+                        seen_banks[b.txn_id] = b
+                for b_id in sorted(seen_banks):
+                    ctx.add_link(
+                        "tally", v.voucher_no, "bank", b_id,
+                        "review", 0.5, "Ambiguous: multiple bank-line subsets match voucher",
+                    )
+                    ctx.unmatched_bank.discard(b_id)
+                ctx.unmatched_tally_bank.discard(v.voucher_no)
+
             if len(exact_combos) == 1:
                 chosen = exact_combos[0]
                 for b in chosen:
@@ -514,12 +527,7 @@ class TallyBankOneToManyPass(MatchingPass):
                     ctx.unmatched_bank.discard(b.txn_id)
                 ctx.unmatched_tally_bank.discard(v.voucher_no)
             elif len(exact_combos) > 1:
-                for b in exact_combos[0]:
-                    ctx.add_link(
-                        "tally", v.voucher_no, "bank", b.txn_id,
-                        "review", 0.5, "Ambiguous: multiple bank-line subsets match voucher",
-                    )
-                ctx.unmatched_tally_bank.discard(v.voucher_no)
+                _mark_ambiguous(exact_combos)
             elif len(fee_combos) == 1:
                 chosen, diff = fee_combos[0]
                 for b in chosen:
@@ -539,12 +547,7 @@ class TallyBankOneToManyPass(MatchingPass):
                     ),
                 )
             elif len(fee_combos) > 1:
-                for b in fee_combos[0][0]:
-                    ctx.add_link(
-                        "tally", v.voucher_no, "bank", b.txn_id,
-                        "review", 0.5, "Ambiguous: multiple bank-line subsets match voucher",
-                    )
-                ctx.unmatched_tally_bank.discard(v.voucher_no)
+                _mark_ambiguous([combo for combo, _ in fee_combos])
 
 
 class SapTallyReferencePass(MatchingPass):

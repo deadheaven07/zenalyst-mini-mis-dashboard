@@ -259,6 +259,32 @@ class TestReconciliationAndMISUnit(unittest.TestCase):
             self.assertTrue(any(l.match_type == "review" for l in ctx.links))
             excs = {(e.source, e.record_id): e.exception_type for e in ExceptionDetector(db).detect(ctx)}
             self.assertEqual(excs[("tally", "RCT-200")], "needs_review")
+            # All 4 candidate bank lines must be marked review and not left unmatched
+            for b_id in ("B20", "B21", "B22", "B23"):
+                self.assertEqual(excs[("bank", b_id)], "needs_review")
+                self.assertNotIn(b_id, ctx.unmatched_bank)
+            db.close()
+
+    def test_one_to_many_overlapping_ambiguous_candidates_not_stolen_later(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(Path(tmp) / "overlap_ambig.db")
+            db.upsert_parties([("C1", "Beta Builders Ltd", "beta builders", "Customer")])
+            # RCT-300 (30,000) has two overlapping subsets: (B30+B31) and (B30+B32)
+            # PMT-301 is a direction-inverted voucher of 20,000 that must NOT silently steal B32
+            db.upsert_tally_vouchers([
+                TallyVoucher("RCT-300", "2026-07-05", "Receipt", "Beta Builders", "C1", "Split", 30000.0, 0.0, "in", 30000.0),
+                TallyVoucher("PMT-301", "2026-07-06", "Payment", "Beta Builders", "C1", "Inverted", 0.0, 20000.0, "out", 20000.0),
+            ])
+            db.upsert_bank_transactions([
+                BankTransaction("B30", "2026-07-05", "2026-07-05", "RTGS CR-ICIC-BETA BUILDERS", "R30", 0.0, 10000.0, "in", 10000.0, 10000.0, 1),
+                BankTransaction("B31", "2026-07-05", "2026-07-05", "RTGS CR-ICIC-BETA BUILDERS", "R31", 0.0, 20000.0, "in", 20000.0, 30000.0, 2),
+                BankTransaction("B32", "2026-07-05", "2026-07-05", "RTGS CR-ICIC-BETA BUILDERS", "R32", 0.0, 20000.0, "in", 20000.0, 50000.0, 3),
+            ])
+            ctx = ReconciliationEngine(db, {"B30": "C1", "B31": "C1", "B32": "C1"}).run()
+            review_bank_ids = {l.right_id for l in ctx.links if l.left_id == "RCT-300" and l.match_type == "review"}
+            self.assertEqual(review_bank_ids, {"B30", "B31", "B32"})
+            pmt_links = [l for l in ctx.links if l.left_id == "PMT-301"]
+            self.assertEqual(pmt_links, [])
             db.close()
 
 
