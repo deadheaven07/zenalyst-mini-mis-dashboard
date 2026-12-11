@@ -472,6 +472,81 @@ class TallyBankDirectionMismatchPass(MatchingPass):
                 ctx.unmatched_bank.discard(b.txn_id)
 
 
+class TallyBankOneToManyPass(MatchingPass):
+    """Pass 4b: One Tally voucher settled across 2-4 Bank lines (same party, direction, date window)."""
+
+    def __init__(self, bank_party_map: dict[str, Optional[str]]) -> None:
+        self.bank_party_map = bank_party_map
+
+    def run(self, ctx: ReconciliationContext) -> None:
+        for v_no in sorted(list(ctx.unmatched_tally_bank)):
+            v = ctx.tally_by_id[v_no]
+            if v.voucher_type == "Journal":
+                continue
+
+            pool = [
+                ctx.bank_by_id[b_id]
+                for b_id in sorted(ctx.unmatched_bank)
+                if ctx.bank_by_id[b_id].direction == v.direction
+                and -5 <= DateNormalizer.days_between(v.voucher_date, ctx.bank_by_id[b_id].txn_date) <= 7
+                and _bank_party_matches(v, ctx.bank_by_id[b_id], self.bank_party_map.get(b_id))
+            ]
+            if len(pool) < 2:
+                continue
+
+            exact_combos: list[tuple[BankTransaction, ...]] = []
+            fee_combos: list[tuple[tuple[BankTransaction, ...], float]] = []
+            for k in range(2, min(len(pool), 4) + 1):
+                for combo in combinations(pool, k):
+                    diff = round(v.amount - sum(b.amount for b in combo), 2)
+                    if abs(diff) <= 0.05:
+                        exact_combos.append(combo)
+                    elif 0.05 < abs(diff) <= 100.0:
+                        fee_combos.append((combo, diff))
+
+            if len(exact_combos) == 1:
+                chosen = exact_combos[0]
+                for b in chosen:
+                    ctx.add_link(
+                        "tally", v.voucher_no, "bank", b.txn_id,
+                        "fuzzy", 0.8, "One voucher settled across several bank lines",
+                    )
+                    ctx.unmatched_bank.discard(b.txn_id)
+                ctx.unmatched_tally_bank.discard(v.voucher_no)
+            elif len(exact_combos) > 1:
+                for b in exact_combos[0]:
+                    ctx.add_link(
+                        "tally", v.voucher_no, "bank", b.txn_id,
+                        "review", 0.5, "Ambiguous: multiple bank-line subsets match voucher",
+                    )
+                ctx.unmatched_tally_bank.discard(v.voucher_no)
+            elif len(fee_combos) == 1:
+                chosen, diff = fee_combos[0]
+                for b in chosen:
+                    ctx.add_link(
+                        "tally", v.voucher_no, "bank", b.txn_id,
+                        "fuzzy", 0.8, "One voucher settled across several bank lines (bank charges deducted; see exceptions)",
+                    )
+                    ctx.unmatched_bank.discard(b.txn_id)
+                ctx.unmatched_tally_bank.discard(v.voucher_no)
+                ctx.pre_exceptions[("tally", v.voucher_no)] = ExceptionRecord(
+                    source="tally",
+                    record_id=v.voucher_no,
+                    exception_type="amount_mismatch",
+                    note=(
+                        f"Voucher says {v.amount:.2f}, bank lines total "
+                        f"{sum(b.amount for b in chosen):.2f} (diff Rs {abs(diff):.2f})"
+                    ),
+                )
+            elif len(fee_combos) > 1:
+                for b in fee_combos[0][0]:
+                    ctx.add_link(
+                        "tally", v.voucher_no, "bank", b.txn_id,
+                        "review", 0.5, "Ambiguous: multiple bank-line subsets match voucher",
+                    )
+                ctx.unmatched_tally_bank.discard(v.voucher_no)
+
+
 class SapTallyReferencePass(MatchingPass):
     """Pass 1 (SAP<->Tally): Explicit invoice reference(s) in Tally narration."""
 
@@ -734,6 +809,7 @@ class ReconciliationEngine:
             TallyBankManyToOnePass(bank_party_map),
             TallyBankJournalPass(),
             TallyBankFeeMismatchPass(bank_party_map),
+            TallyBankOneToManyPass(bank_party_map),
             TallyBankDirectionMismatchPass(bank_party_map),
             SapTallyReferencePass(),
             SapTallyFuzzyPass(),

@@ -221,6 +221,46 @@ class TestReconciliationAndMISUnit(unittest.TestCase):
             self.assertEqual(excs[("tally", "PMT-99")], "needs_review")
             db.close()
 
+    def test_one_tally_voucher_to_multiple_bank_lines_and_fee(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(Path(tmp) / "one_to_many.db")
+            db.upsert_parties([("V1", "Alpha Cements Pvt Ltd", "alpha cements", "Vendor")])
+            # 1 Payment voucher PMT-100 (50,000) settled across 2 bank debits (30,000 + 19,988.20 = 49,988.20, Rs 11.80 fee)
+            db.upsert_tally_vouchers([
+                TallyVoucher("PMT-100", "2026-07-05", "Payment", "Alpha Cements", "V1", "Split payment", 0.0, 50000.0, "out", 50000.0),
+            ])
+            db.upsert_bank_transactions([
+                BankTransaction("B10", "2026-07-06", "2026-07-06", "RTGS DR-HDFC-ALPHA CEMENTS", "R10", 30000.0, 0.0, "out", 30000.0, 70000.0, 1),
+                BankTransaction("B11", "2026-07-06", "2026-07-06", "RTGS DR-HDFC-ALPHA CEMENTS", "R11", 19988.20, 0.0, "out", 19988.20, 50011.80, 2),
+            ])
+            ctx = ReconciliationEngine(db, {"B10": "V1", "B11": "V1"}).run()
+            tb_links = [(l.left_id, l.right_id, l.match_type) for l in ctx.links if l.left_source == "tally"]
+            self.assertEqual(sorted(tb_links), [("PMT-100", "B10", "fuzzy"), ("PMT-100", "B11", "fuzzy")])
+            excs = {(e.source, e.record_id): e.exception_type for e in ExceptionDetector(db).detect(ctx)}
+            self.assertEqual(excs[("tally", "PMT-100")], "amount_mismatch")
+            db.close()
+
+    def test_one_to_many_bank_ambiguity_routes_to_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(Path(tmp) / "ambig_1m.db")
+            db.upsert_parties([("C1", "Beta Builders Ltd", "beta builders", "Customer")])
+            # 1 Receipt (30,000) and 3 bank credits (10k, 20k, 30k? No: 10k, 20k, 10k, 20k -> 10k+20k twice)
+            # Use 10k, 20k, 15k, 15k -> two distinct pairs sum to 30,000!
+            db.upsert_tally_vouchers([
+                TallyVoucher("RCT-200", "2026-07-05", "Receipt", "Beta Builders", "C1", "Ambiguous split", 30000.0, 0.0, "in", 30000.0),
+            ])
+            db.upsert_bank_transactions([
+                BankTransaction("B20", "2026-07-05", "2026-07-05", "RTGS CR-ICIC-BETA BUILDERS", "R20", 0.0, 10000.0, "in", 10000.0, 10000.0, 1),
+                BankTransaction("B21", "2026-07-05", "2026-07-05", "RTGS CR-ICIC-BETA BUILDERS", "R21", 0.0, 20000.0, "in", 20000.0, 30000.0, 2),
+                BankTransaction("B22", "2026-07-05", "2026-07-05", "RTGS CR-ICIC-BETA BUILDERS", "R22", 0.0, 15000.0, "in", 15000.0, 45000.0, 3),
+                BankTransaction("B23", "2026-07-05", "2026-07-05", "RTGS CR-ICIC-BETA BUILDERS", "R23", 0.0, 15000.0, "in", 15000.0, 60000.0, 4),
+            ])
+            ctx = ReconciliationEngine(db, {"B20": "C1", "B21": "C1", "B22": "C1", "B23": "C1"}).run()
+            self.assertTrue(any(l.match_type == "review" for l in ctx.links))
+            excs = {(e.source, e.record_id): e.exception_type for e in ExceptionDetector(db).detect(ctx)}
+            self.assertEqual(excs[("tally", "RCT-200")], "needs_review")
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()
