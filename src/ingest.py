@@ -13,8 +13,27 @@ from .party_resolver import PartyResolver
 class DataIngestor:
     """Loads SAP, Tally, Bank CSVs and opening balances into SQLite."""
 
+    REQUIRED_SAP_COLS = {
+        "Posting Date", "Document No", "Document Type",
+        "Customer/Vendor ID", "Customer/Vendor Name", "Reference",
+        "Net Amount", "GST Amount", "Gross Amount",
+    }
+    REQUIRED_TALLY_COLS = {
+        "Date", "Voucher Type", "Voucher No", "Party Ledger", "Narration", "Debit", "Credit",
+    }
+    REQUIRED_BANK_COLS = {
+        "Txn Date", "Description", "Debit", "Credit", "Balance", "Txn ID",
+    }
+
     def __init__(self, db: DatabaseManager) -> None:
         self.db = db
+
+    @staticmethod
+    def _validate_headers(reader: csv.DictReader, required: set[str], path: Path) -> None:
+        fields = set(reader.fieldnames or [])
+        missing = sorted(required - fields)
+        if missing:
+            raise ValueError(f"Missing required column(s) in {path.name}: {missing}")
 
     def ingest_folder(self, input_dir: str | Path) -> PartyResolver:
         folder = Path(input_dir)
@@ -68,7 +87,9 @@ class DataIngestor:
         party_types: dict[str, str] = {}
 
         with open(path, encoding="utf-8-sig", newline="") as f:
-            for row in csv.DictReader(f):
+            reader = csv.DictReader(f)
+            self._validate_headers(reader, self.REQUIRED_SAP_COLS, path)
+            for row in reader:
                 pid = row["Customer/Vendor ID"].strip()
                 cname = row["Customer/Vendor Name"].strip()
                 doc_type = row["Document Type"].strip()
@@ -98,7 +119,9 @@ class DataIngestor:
         aliases: dict[str, tuple[str, str, float]] = {}
 
         with open(path, encoding="utf-8-sig", newline="") as f:
-            for row in csv.DictReader(f):
+            reader = csv.DictReader(f)
+            self._validate_headers(reader, self.REQUIRED_TALLY_COLS, path)
+            for row in reader:
                 ledger = row["Party Ledger"].strip()
                 pid, score = resolver.resolve(ledger, is_bank_description=False)
                 if pid is not None:
@@ -133,7 +156,9 @@ class DataIngestor:
         aliases: dict[str, tuple[str, str, float]] = {}
 
         with open(path, encoding="utf-8-sig", newline="") as f:
-            for idx, row in enumerate(csv.DictReader(f), start=1):
+            reader = csv.DictReader(f)
+            self._validate_headers(reader, self.REQUIRED_BANK_COLS, path)
+            for idx, row in enumerate(reader, start=1):
                 desc = row.get("Description", "").strip()
                 pid, score = resolver.resolve(desc, is_bank_description=True)
                 if pid is not None:

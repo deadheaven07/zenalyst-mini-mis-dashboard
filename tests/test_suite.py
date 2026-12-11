@@ -189,6 +189,38 @@ class TestReconciliationAndMISUnit(unittest.TestCase):
             self.assertEqual(mis["receivables_outstanding"], 118000.0)
             db.close()
 
+    def test_missing_csv_header_raises_value_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "sap_invoices.csv").write_text("Posting Date,Document No\n01.07.2026,1\n", encoding="utf-8")
+            (p / "tally_vouchers.csv").write_text("Date,Voucher Type,Voucher No,Party Ledger,Narration,Debit,Credit\n", encoding="utf-8")
+            (p / "bank_statement.csv").write_text("Txn Date,Description,Debit,Credit,Balance,Txn ID\n", encoding="utf-8")
+            with self.assertRaises(ValueError) as cm:
+                run_pipeline(p, p / "out")
+            self.assertIn("Missing required column", str(cm.exception))
+
+    def test_ambiguous_same_day_same_amount_sap_tie_marks_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(Path(tmp) / "tie.db")
+            db.upsert_parties([("V1", "Alpha Cements Pvt Ltd", "alpha cements", "Vendor")])
+            db.upsert_sap_invoices([
+                SapInvoice("5001", "2026-07-01", "2026-07-31", "Purchase", "V1", "Alpha Cements Pvt Ltd", "AC/1/26-27", 10000.0, 1800.0, 11800.0),
+                SapInvoice("5002", "2026-07-01", "2026-07-31", "Purchase", "V1", "Alpha Cements Pvt Ltd", "AC/2/26-27", 10000.0, 1800.0, 11800.0),
+            ])
+            db.upsert_tally_vouchers([
+                TallyVoucher("PMT-99", "2026-07-05", "Payment", "Alpha Cements", "V1", "Payment on account", 0.0, 11800.0, "out", 11800.0),
+            ])
+            db.upsert_bank_transactions([
+                BankTransaction("B1", "2026-07-06", "2026-07-06", "RTGS DR-HDFC-ALPHA CEMENTS", "R1", 11800.0, 0.0, "out", 11800.0, 88200.0, 1),
+            ])
+            ctx = ReconciliationEngine(db, {"B1": "V1"}).run()
+            sap_links = [l for l in ctx.links if l.left_source == "sap"]
+            self.assertEqual(len(sap_links), 1)
+            self.assertEqual(sap_links[0].match_type, "review")
+            excs = {(e.source, e.record_id): e.exception_type for e in ExceptionDetector(db).detect(ctx)}
+            self.assertEqual(excs[("tally", "PMT-99")], "needs_review")
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

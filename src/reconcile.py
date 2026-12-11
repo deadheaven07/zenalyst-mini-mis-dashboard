@@ -575,24 +575,33 @@ class SapTallyFuzzyPass(MatchingPass):
 
                 narr_refs = ReferenceExtractor.extract_all(v.narration)
 
+                def _ref_sim(inv: SapInvoice) -> float:
+                    if not (narr_refs and inv.reference):
+                        return 0.0
+                    return max(SequenceMatcher(None, r.upper(), inv.reference.upper()).ratio() for r in narr_refs)
+
                 def _tie_key(item: tuple[SapInvoice, float, int]) -> tuple[float, bool, str, str]:
                     inv, _, d = item
-                    ref_sim = (
-                        max(SequenceMatcher(None, r.upper(), inv.reference.upper()).ratio() for r in narr_refs)
-                        if (narr_refs and inv.reference)
-                        else 0.0
-                    )
-                    return (-ref_sim, d < 0, inv.posting_date, inv.document_no)
+                    return (-_ref_sim(inv), d < 0, inv.posting_date, inv.document_no)
 
                 candidates.sort(key=_tie_key)
-                inv, rate, _ = candidates[0]
-                ctx.add_link(
-                    "sap", inv.document_no, "tally", v.voucher_no,
-                    "fuzzy", 0.85, "Party, amount (net of TDS) and date",
-                )
-                ctx.sap_covered_amount[inv.document_no] += v.amount
-                ctx.sap_inferred_tds_rate[inv.document_no] = rate
-                ctx.unmatched_tally_sap.discard(v.voucher_no)
+                top_inv, top_rate, _ = candidates[0]
+                sec_inv, _, _ = candidates[1]
+                # Break tie only when reference similarity or posting date distinguishes the top candidate
+                if _ref_sim(top_inv) > _ref_sim(sec_inv) or top_inv.posting_date != sec_inv.posting_date:
+                    ctx.add_link(
+                        "sap", top_inv.document_no, "tally", v.voucher_no,
+                        "fuzzy", 0.85, "Party, amount (net of TDS) and date",
+                    )
+                    ctx.sap_covered_amount[top_inv.document_no] += v.amount
+                    ctx.sap_inferred_tds_rate[top_inv.document_no] = top_rate
+                    ctx.unmatched_tally_sap.discard(v.voucher_no)
+                else:
+                    ctx.add_link(
+                        "sap", top_inv.document_no, "tally", v.voucher_no,
+                        "review", 0.5, "Ambiguous: multiple open invoices with same amount and date",
+                    )
+                    ctx.unmatched_tally_sap.discard(v.voucher_no)
 
 
 class SapTallyCombinedAndPartPass(MatchingPass):
